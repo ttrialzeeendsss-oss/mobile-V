@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f172a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>MeterDigit Mobile</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<style>
+  :root { --bg:#0f172a; --card:#ffffff; --ink:#0f172a; --muted:#64748b; --acc:#2563eb; --line:#e2e8f0; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html, body { margin:0; height:100%; background:var(--bg); font-family:-apple-system, "Segoe UI", Roboto, Arial, sans-serif; color:var(--ink); }
+  .app { min-height:100%; display:flex; flex-direction:column; padding-bottom:env(safe-area-inset-bottom); }
+  header { color:#fff; padding:calc(12px + env(safe-area-inset-top)) 18px 10px; display:flex; align-items:center; gap:10px; }
+  header b { font-size:17px; } header span { font-size:12px; color:#94a3b8; margin-left:auto; }
+  .cam { position:relative; margin:0 12px; border-radius:16px; overflow:hidden; background:#000; aspect-ratio:3/4; }
+  video, .cam img { width:100%; height:100%; object-fit:cover; display:block; }
+  .frame { position:absolute; left:6%; right:6%; top:38%; height:20%; border:3px solid #22c55e; border-radius:10px; box-shadow:0 0 0 999px rgba(0,0,0,.45); }
+  .frame::after { content:'Наведіть рамку на цифри табло'; position:absolute; top:-30px; left:0; right:0; text-align:center; color:#fff; font-size:13px; }
+  .status { position:absolute; bottom:10px; left:10px; right:10px; text-align:center; color:#cbd5e1; font-size:12px; }
+  .actions { display:flex; gap:10px; padding:14px 12px 6px; }
+  button, label.btn { flex:1; font:inherit; font-size:16px; border:0; border-radius:14px; padding:15px 10px; text-align:center; cursor:pointer; }
+  .shoot { background:var(--acc); color:#fff; font-weight:600; flex:2; }
+  label.btn, .ghost { background:#1e293b; color:#e2e8f0; }
+  .card { background:var(--card); border-radius:18px 18px 0 0; margin-top:10px; padding:16px 16px 24px; flex:1; }
+  .card h2 { margin:0 0 6px; font-size:13px; color:var(--muted); font-weight:600; letter-spacing:.03em; }
+  .reading { font-family:ui-monospace, Menlo, Consolas, monospace; font-size:46px; font-weight:700; letter-spacing:6px; color:var(--acc); min-height:56px; }
+  .sub { font-size:13px; color:var(--muted); margin-bottom:10px; }
+  .digits { display:flex; gap:8px; overflow-x:auto; padding-bottom:6px; }
+  .dg { flex:none; width:58px; text-align:center; font-size:12px; color:var(--muted); }
+  .dg canvas { width:58px; height:58px; image-rendering:pixelated; border-radius:8px; background:#000; display:block; margin-bottom:3px; }
+  .dg b { display:block; font-size:18px; color:var(--ink); }
+  .low b { color:#d97706; }
+  .hist { margin-top:16px; border-top:1px solid var(--line); padding-top:10px; }
+  .row { display:flex; justify-content:space-between; font-size:14px; padding:7px 0; border-bottom:1px solid var(--line); }
+  .row span:first-child { font-family:ui-monospace, Menlo, Consolas, monospace; font-weight:600; letter-spacing:2px; }
+  .row span:last-child { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header><b>MeterDigit Mobile</b><span id="net">модель int8 · офлайн</span></header>
+  <div class="cam" id="cam">
+    <video id="video" playsinline muted autoplay></video>
+    <div class="frame"></div>
+    <div class="status" id="status">Запуск камери…</div>
+  </div>
+  <div class="actions">
+    <label class="btn" for="pick">Фото</label>
+    <input type="file" id="pick" accept="image/*" capture="environment" hidden>
+    <button class="shoot" id="shoot">Зчитати показ</button>
+  </div>
+  <section class="card">
+    <h2>ПОКАЗ ЛІЧИЛЬНИКА</h2>
+    <div class="reading" id="reading">—</div>
+    <div class="sub" id="sub">Наведіть камеру на табло і натисніть «Зчитати показ»</div>
+    <div class="digits" id="digits"></div>
+    <div class="hist"><h2>ІСТОРІЯ ЗЧИТУВАНЬ</h2><div id="hist"></div></div>
+  </section>
+</div>
+<script src="meterdigit-engine.js"></script>
+<script>
+{
+  const $ = (id) => document.getElementById(id);
+  const { Engine, toGray, toMnist, segmentDigits } = MeterDigitEngine;
+  let engine = null;
+  fetch('model.json').then((r) => r.json()).then((m) => { engine = new Engine(m); });
+
+  // ---- камера ----
+  const video = $('video');
+  async function startCamera() {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 960 }, height: { ideal: 1280 } }, audio: false });
+      video.srcObject = stream; await video.play();
+      $('status').textContent = `Камера: ${video.videoWidth}×${video.videoHeight}`;
+    } catch (e) { $('status').textContent = 'Камера недоступна — використайте кнопку «Фото»'; }
+  }
+  startCamera();
+
+  // ---- зчитування з області рамки ----
+  function readFrom(source, sw, sh) {
+    if (!engine) return;
+    const el = $('cam').getBoundingClientRect();                 // відображення object-fit: cover → координати кадру
+    const scale = Math.max(el.width / sw, el.height / sh), dx = (el.width - sw * scale) / 2, dy = (el.height - sh * scale) / 2;
+    const fx = 0.06 * el.width, fy = 0.38 * el.height, fw = 0.88 * el.width, fh = 0.20 * el.height;
+    const rx = (fx - dx) / scale, ry = (fy - dy) / scale, rw = fw / scale, rh = fh / scale;
+    const W = 640, H = Math.round(640 * rh / rw);
+    const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+    const c = cv.getContext('2d', { willReadFrequently: true }); c.drawImage(source, rx, ry, rw, rh, 0, 0, W, H);
+    const gray = toGray(c.getImageData(0, 0, W, H).data, W * H);
+    const t0 = performance.now(), segs = segmentDigits(gray, W, H), res = [];
+    for (const s of segs) {
+      if (s.w < W * 0.03) continue;                                // відкидаємо дрібні артефакти
+      const m = toMnist(s.gray, s.w, s.h, { invert: s.invert }); if (m.empty) continue;
+      const r = engine.infer(m.img); res.push({ img: m.img, ...r });
+    }
+    const ms = performance.now() - t0;
+    if (!res.length) { $('reading').textContent = '—'; $('sub').textContent = 'Цифри в рамці не знайдено'; $('digits').innerHTML = ''; return; }
+    const value = res.map((r) => r.label).join(''), minC = Math.min(...res.map((r) => r.confidence));
+    $('reading').textContent = value;
+    $('sub').textContent = `${res.length} цифр · мін. упевненість ${(minC * 100).toFixed(0)} % · ${ms.toFixed(1)} мс на весь показ`;
+    $('digits').innerHTML = '';
+    res.forEach((r) => {
+      const d = document.createElement('div'); d.className = 'dg' + (r.confidence < 0.8 ? ' low' : '');
+      const cv2 = document.createElement('canvas'); cv2.width = cv2.height = 28;
+      const ctx = cv2.getContext('2d'), id = ctx.createImageData(28, 28);
+      for (let i = 0; i < 784; i++) { id.data[4 * i] = id.data[4 * i + 1] = id.data[4 * i + 2] = r.img[i]; id.data[4 * i + 3] = 255; }
+      ctx.putImageData(id, 0, 0);
+      d.appendChild(cv2); d.insertAdjacentHTML('beforeend', `<b>${r.label}</b>${(r.confidence * 100).toFixed(0)} %`);
+      $('digits').appendChild(d);
+    });
+    saveHistory(value);
+    if (navigator.vibrate) try { navigator.vibrate(30); } catch (e) {}
+  }
+  $('shoot').onclick = () => { if (video.videoWidth) readFrom(video, video.videoWidth, video.videoHeight); };
+  $('pick').onchange = (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    const img = new Image(); img.onload = () => { video.style.display = 'none'; let p = $('cam').querySelector('img'); if (!p) { p = document.createElement('img'); $('cam').prepend(p); } p.src = img.src; setTimeout(() => readFrom(img, img.naturalWidth, img.naturalHeight), 50); };
+    img.src = URL.createObjectURL(f);
+  };
+
+  // ---- історія (локально на телефоні) ----
+  const KEY = 'meterdigit.history';
+  const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || []; } catch (e) { return []; } };
+  function render() {
+    $('hist').innerHTML = load().slice(0, 8).map((h) => `<div class="row"><span>${h.v.replace(/[^0-9]/g, '')}</span><span>${new Date(h.t).toLocaleString('uk-UA')}</span></div>`).join('') || '<div class="sub">Ще немає зчитувань</div>';
+  }
+  function saveHistory(v) { const h = load(); h.unshift({ v, t: Date.now() }); try { localStorage.setItem(KEY, JSON.stringify(h.slice(0, 50))); } catch (e) {} render(); }
+  render();
+
+  // ---- офлайн-режим (PWA) ----
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+</script>
+</body>
+</html>
