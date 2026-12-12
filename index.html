@@ -65,7 +65,7 @@
 <script>
 {
   const $ = (id) => document.getElementById(id);
-  const { Engine, toGrayMax, readMeter } = MeterDigitEngine;
+  const { Engine, readMeterRGBA } = MeterDigitEngine;
   let engine = null;
   fetch('model.json').then((r) => r.json()).then((m) => { engine = new Engine(m); });
 
@@ -89,10 +89,9 @@
     const rx = (fx - dx) / scale, ry = (fy - dy) / scale, rw = fw / scale, rh = fh / scale;
     const W = 640, H = Math.round(640 * rh / rw);
     const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
-    const c = cv.getContext('2d', { willReadFrequently: true }); c.drawImage(source, rx, ry, rw, rh, 0, 0, W, H);
-    // max(R,G,B): червоні цифри дробової частини барабанного лічильника не зливаються з тлом
-    const gray = toGrayMax(c.getImageData(0, 0, W, H).data, W * H);
-    const R = readMeter(engine, gray, W, H), res = R.digits.filter((d) => !d.point), ms = R.ms;
+    const c = cv.getContext('2d', { willReadFrequently: true }); c.imageSmoothingQuality = 'high'; c.drawImage(source, rx, ry, rw, rh, 0, 0, W, H);
+    // два варіанти відтінків сірого (яскравість і max(R,G,B) – для червоних цифр барабана), обидві полярності
+    const R = readMeterRGBA(engine, c.getImageData(0, 0, W, H).data, W, H), res = R.digits.filter((d) => !d.point), ms = R.ms;
     if (!res.length) { $('reading').textContent = '—'; $('sub').textContent = 'Цифри в рамці не знайдено – наблизьте телефон'; $('digits').innerHTML = ''; return; }
     const value = R.text, minC = Math.min(...res.map((r) => r.confidence));
     $('reading').textContent = value;

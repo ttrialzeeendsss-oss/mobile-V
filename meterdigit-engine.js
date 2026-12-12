@@ -265,14 +265,26 @@
         let inkN = 0; for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) inkN += mask[y * W + x];
         frac = inkN / ((x1 - x0 + 1) * (y1 - y0 + 1)); if (frac > 0.5) score *= 0.2;
       }
-      cands.push({ score, frac, digits: res, invert: inv, hd: dg.length ? dg.reduce((a, d) => a + d.y1 - d.y0 + 1, 0) / dg.length : 0 });
+      cands.push({ score, frac, digits: res, invert: inv, hd: dg.length ? dg.reduce((a, d) => a + d.y1 - d.y0 + 1, 0) / dg.length : 0,
+                   conf: dg.length ? dg.reduce((a, d) => a + d.confidence, 0) / dg.length : 0 });
     }
     const [A, B] = cands;
     // порівняння полярностей за часткою чорнила – лише для рядків співмірної висоти (той самий об'єкт у двох полярностях)
-    if (A.digits.length && B.digits.length && A.hd < 1.6 * B.hd && B.hd < 1.6 * A.hd) { if (A.frac < 0.7 * B.frac) B.score *= 0.3; else if (B.frac < 0.7 * A.frac) A.score *= 0.3; }
+    // і лише якщо варіант з меншою часткою розпізнано не менш упевнено
+    if (A.digits.length && B.digits.length && A.hd < 1.6 * B.hd && B.hd < 1.6 * A.hd) {
+      if (A.frac < 0.7 * B.frac && A.conf >= B.conf - 0.1) B.score *= 0.3; else if (B.frac < 0.7 * A.frac && B.conf >= A.conf - 0.1) A.score *= 0.3;
+    }
     const best = A.score >= B.score ? A : B;
     const text = best.digits.map((d) => (d.point ? '.' : d.label)).join('');
-    return { text, digits: best.digits, invert: best.invert, ms: (typeof performance !== 'undefined' ? performance : Date).now() - t0 };
+    return { text, digits: best.digits, invert: best.invert, score: best.score, ms: (typeof performance !== 'undefined' ? performance : Date).now() - t0 };
+  }
+  /** Зчитування з кольорового зображення (RGBA): два варіанти відтінків сірого – яскравість (0,299 R + 0,587 G + 0,114 B)
+   *  і максимум каналів (червоні цифри барабана), обирається результат з більшою оцінкою. */
+  function readMeterRGBA(engine, rgba, W, H) {
+    const t0 = (typeof performance !== 'undefined' ? performance : Date).now(), n = W * H;
+    const a = readMeter(engine, toGray(rgba, n), W, H), b = readMeter(engine, toGrayMax(rgba, n), W, H);
+    const r = a.score >= b.score ? a : b;
+    return { ...r, gray: a.score >= b.score ? 'luminance' : 'max', ms: (typeof performance !== 'undefined' ? performance : Date).now() - t0 };
   }
   function segmentPolarity(gray, W, H, inv) {
     const { ink, mask, invert } = inkMap(gray, W, H, { invert: inv });
@@ -325,5 +337,5 @@
       return { x0: c.x0, x1: c.x1, y0: c.y0, y1: c.y1, invert, fill: c.area / (cw * ch), ...inkToMnist(sub, cw, ch) };
     }) };
   }
-  return { Engine, toGray, toGrayMax, toMnist, inkToMnist, inkMap, segmentMeter, readMeter, segmentDigits, otsu };
+  return { Engine, toGray, toGrayMax, toMnist, inkToMnist, inkMap, segmentMeter, readMeter, readMeterRGBA, segmentDigits, otsu };
 });
