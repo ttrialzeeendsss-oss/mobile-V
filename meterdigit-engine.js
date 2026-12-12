@@ -90,6 +90,13 @@
     for (let i = 0; i < n; i++) g[i] = Math.round(0.299 * rgba[4 * i] + 0.587 * rgba[4 * i + 1] + 0.114 * rgba[4 * i + 2]);
     return g;
   }
+  // Для фото лічильників: максимум каналів R, G, B. Червоні цифри дробової частини барабанного лічильника
+  // у звичайному перетворенні (0,299 R + …) стають тьмяно-сірими й зливаються з корпусом, а тут – яскраві, як білі
+  function toGrayMax(rgba, n) {
+    const g = new Uint8ClampedArray(n);
+    for (let i = 0; i < n; i++) g[i] = Math.max(rgba[4 * i], rgba[4 * i + 1], rgba[4 * i + 2]);
+    return g;
+  }
   // Поріг Оцу для бінаризації
   function otsu(g) {
     const hist = new Array(256).fill(0); for (const v of g) hist[v]++;
@@ -110,6 +117,10 @@
     const invert = opts.invert ?? (fg > gray.length / 2);            // темні цифри на світлому тлі → інвертувати
     const ink = new Float32Array(W * H);
     for (let i = 0; i < W * H; i++) { const v = invert ? 255 - gray[i] : gray[i]; const t = invert ? 255 - th : th; ink[i] = v > t ? v : 0; }
+    return { ...inkToMnist(ink, W, H), invert, threshold: th };
+  }
+  /** Цифра з карти «чорнила» (0 – тло) → вхід 28×28 у стилі MNIST. */
+  function inkToMnist(ink, W, H) {
     let x0 = W, y0 = H, x1 = -1, y1 = -1;
     for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (ink[y * W + x] > 0) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
     const out = new Uint8Array(784);
@@ -135,7 +146,7 @@
       const X = x + ox, Y = y + oy; if (X < 0 || Y < 0 || X >= 28 || Y >= 28) continue;
       out[Y * 28 + X] = Math.min(255, Math.round(small[y * nw + x] * 255 / (mx || 1)));
     }
-    return { img: out, empty: false, invert, threshold: th };
+    return { img: out, empty: false };
   }
   /** Розбиває рядок показу лічильника на окремі цифри:
    *  бінаризація Оцу → видалення компонент, що торкаються краю кадру (рамка табло, корпус) →
@@ -166,5 +177,153 @@
       return { x0: xa, x1: xb, w, h: H, gray: crop, invert };
     });
   }
-  return { Engine, toGray, toMnist, segmentDigits, otsu };
+
+  /* ---------- зчитування табло (v2): адаптивний поріг + компоненти зв'язності ---------- */
+  /** Карта «чорнила»: різниця з локальним середнім (вікно ≈ ¼ меншої сторони), стійка до нерівномірного
+   *  освітлення, відблисків і рамок. Повертає ink 0..1, маску та полярність (invert – темні цифри на світлому тлі). */
+  function inkMap(gray, W, H, opts = {}) {
+    let invert = opts.invert;
+    if (invert === undefined) { const th = otsu(gray); let fg = 0; for (const v of gray) if (v > th) fg++; invert = fg > gray.length / 2; }
+    // 1) згладжування 3×3 (придушення шуму матриці камери); 2) локальні середнє m і СКВ σ у вікні ≈ ¼ меншої сторони;
+    // 3) піксель – «чорнило», якщо d = v − m > max(12, 0,5σ) (адаптивний поріг типу Sauvola): працює і для тьмяних
+    //    червоних цифр барабана, і для контрастних РКІ, не залежить від яскравого корпусу поруч
+    const v = new Float32Array(W * H);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      let acc = 0, n = 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const X = x + dx, Y = y + dy; if (X < 0 || Y < 0 || X >= W || Y >= H) continue; acc += gray[Y * W + X]; n++; }
+      v[y * W + x] = invert ? 255 - acc / n : acc / n;
+    }
+    const r = Math.min(75, Math.max(7, Math.round(Math.min(W, H) * 0.25))), W1 = W + 1;
+    const ii = new Float64Array(W1 * (H + 1)), i2 = new Float64Array(W1 * (H + 1));
+    for (let y = 0; y < H; y++) { let s1 = 0, s2 = 0; for (let x = 0; x < W; x++) { const q = v[y * W + x]; s1 += q; s2 += q * q; ii[(y + 1) * W1 + x + 1] = ii[y * W1 + x + 1] + s1; i2[(y + 1) * W1 + x + 1] = i2[y * W1 + x + 1] + s2; } }
+    const ink = new Float32Array(W * H), mask = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) {
+      const ya = Math.max(0, y - r), yb = Math.min(H, y + r + 1);
+      for (let x = 0; x < W; x++) {
+        const xa = Math.max(0, x - r), xb = Math.min(W, x + r + 1), n = (yb - ya) * (xb - xa);
+        const m = (ii[yb * W1 + xb] - ii[ya * W1 + xb] - ii[yb * W1 + xa] + ii[ya * W1 + xa]) / n;
+        const m2 = (i2[yb * W1 + xb] - i2[ya * W1 + xb] - i2[yb * W1 + xa] + i2[ya * W1 + xa]) / n;
+        const sd = Math.sqrt(Math.max(0, m2 - m * m)), d = v[y * W + x] - m, T = Math.max(12, 0.5 * sd);
+        if (d > T) { mask[y * W + x] = 1; ink[y * W + x] = Math.min(1, d / (T + sd)); }
+      }
+    }
+    return { ink, mask, invert };
+  }
+  // Компоненти зв'язності (8-сусідство): мітки та габарити
+  function components(mask, W, H) {
+    const lab = new Int32Array(W * H), comps = [], st = [];
+    for (let p0 = 0; p0 < W * H; p0++) {
+      if (!mask[p0] || lab[p0]) continue;
+      const id = comps.length + 1, c = { ids: [id], x0: W, y0: H, x1: -1, y1: -1, area: 0 };
+      lab[p0] = id; st.push(p0);
+      while (st.length) {
+        const p = st.pop(), x = p % W, y = (p / W) | 0; c.area++;
+        if (x < c.x0) c.x0 = x; if (x > c.x1) c.x1 = x; if (y < c.y0) c.y0 = y; if (y > c.y1) c.y1 = y;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const X = x + dx, Y = y + dy; if (X < 0 || Y < 0 || X >= W || Y >= H) continue;
+          const q = Y * W + X; if (mask[q] && !lab[q]) { lab[q] = id; st.push(q); }
+        }
+      }
+      comps.push(c);
+    }
+    return { lab, comps };
+  }
+  /** Пошук і нормалізація цифр показу в області рамки.
+   *  1) карта чорнила; 2) компоненти без тих, що торкаються краю, і без рамок (габарит містить ≥ 2 інших компонент);
+   *  3) об'єднання сегментів однієї цифри (перекриття по x ≥ 50 %, малий проміжок по y) – так збираються
+   *     семисегментні цифри; 4) рядок найвищих груп = цифри; малі групи біля базової лінії між цифрами – десяткова крапка.
+   *  Повертає [{ point: true } | { x0, x1, y0, y1, img, empty }] зліва направо. */
+  function segmentMeter(gray, W, H, opts = {}) {
+    if (opts.invert !== undefined) return segmentPolarity(gray, W, H, opts.invert).digits;
+    // полярність невідома: темні цифри на світлому РКІ чи світлі на темному LED – обирається варіант
+    // з кращим рядком цифр (оцінка кількість × висота²)
+    const a = segmentPolarity(gray, W, H, true), b = segmentPolarity(gray, W, H, false);
+    return (a.score >= b.score ? a : b).digits;
+  }
+  /** Повне зчитування показу: сегментація для обох полярностей, класифікація кожної цифри моделлю,
+   *  вибір варіанта з більшою сумою «упевненість × висота²». Повертає { text, digits: [{label, confidence, probs, img}|{point}], ms }. */
+  function readMeter(engine, gray, W, H) {
+    const t0 = (typeof performance !== 'undefined' ? performance : Date).now();
+    const cands = [];
+    for (const inv of [true, false]) {
+      const { digits, mask } = segmentPolarity(gray, W, H, inv);
+      let score = 0;
+      const res = digits.filter((d) => d.point || !d.empty).map((d) => {
+        if (d.point) return { point: true, x0: d.x0 };
+        // суцільні групи (вікна барабанів, світлі клітинки при хибній полярності) мають велике заповнення – внесок зменшується
+        const r = engine.infer(d.img); score += r.confidence * (d.y1 - d.y0 + 1) ** 2 * ((d.fill > 0.62 && (d.x1 - d.x0) > 0.4 * (d.y1 - d.y0)) || d.fill > 0.8 ? 0.2 : 1);
+        return { ...r, img: d.img, x0: d.x0, x1: d.x1, y0: d.y0, y1: d.y1 };
+      });
+      while (res.length && res[0].point) res.shift();
+      while (res.length && res[res.length - 1].point) res.pop();
+      if (res.filter((d) => d.point).length > 1) score *= 0.25;          // більше однієї крапки – ознака хибної полярності
+      // частка «чорнила» в смузі рядка: штрихи цифр займають меншість площі; при хибній полярності
+      // чорнилом стають вікна барабанів, клітинки чи тло РКІ
+      let frac = 1; const dg = res.filter((d) => !d.point);
+      if (dg.length) {
+        const x0 = Math.min(...dg.map((d) => d.x0)), x1 = Math.max(...dg.map((d) => d.x1)), y0 = Math.min(...dg.map((d) => d.y0)), y1 = Math.max(...dg.map((d) => d.y1));
+        let inkN = 0; for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) inkN += mask[y * W + x];
+        frac = inkN / ((x1 - x0 + 1) * (y1 - y0 + 1)); if (frac > 0.5) score *= 0.2;
+      }
+      cands.push({ score, frac, digits: res, invert: inv, hd: dg.length ? dg.reduce((a, d) => a + d.y1 - d.y0 + 1, 0) / dg.length : 0 });
+    }
+    const [A, B] = cands;
+    // порівняння полярностей за часткою чорнила – лише для рядків співмірної висоти (той самий об'єкт у двох полярностях)
+    if (A.digits.length && B.digits.length && A.hd < 1.6 * B.hd && B.hd < 1.6 * A.hd) { if (A.frac < 0.7 * B.frac) B.score *= 0.3; else if (B.frac < 0.7 * A.frac) A.score *= 0.3; }
+    const best = A.score >= B.score ? A : B;
+    const text = best.digits.map((d) => (d.point ? '.' : d.label)).join('');
+    return { text, digits: best.digits, invert: best.invert, ms: (typeof performance !== 'undefined' ? performance : Date).now() - t0 };
+  }
+  function segmentPolarity(gray, W, H, inv) {
+    const { ink, mask, invert } = inkMap(gray, W, H, { invert: inv });
+    const { lab, comps: all } = components(mask, W, H);
+    let comps = all.filter((c) => c.area >= 4 && c.x0 > 0 && c.y0 > 0 && c.x1 < W - 1 && c.y1 < H - 1 && (c.x1 - c.x0 + 1) <= 0.6 * W);
+    const inside = (a, b) => a.x0 >= b.x0 && a.x1 <= b.x1 && a.y0 >= b.y0 && a.y1 <= b.y1;
+    comps = comps.filter((b) => comps.filter((a) => a !== b && inside(a, b) && (a.y1 - a.y0) >= 0.2 * (b.y1 - b.y0)).length < 2);
+    comps = comps.filter((c) => { const cw = c.x1 - c.x0 + 1, ch = c.y1 - c.y0 + 1; return !((cw < 0.06 * ch && ch > 20) || (ch < 0.06 * cw && cw > 20)); });  // тонкі лінії рамки
+    const small = (C, D) => Math.max(C.x1 - C.x0, C.y1 - C.y0) + 1 < 0.35 * (D.y1 - D.y0 + 1);
+    for (let merged = true; merged;) {
+      merged = false;
+      outer: for (let a = 0; a < comps.length; a++) for (let b = a + 1; b < comps.length; b++) {
+        const A = comps[a], B = comps[b];
+        if (small(A, B) || small(B, A)) continue;
+        const ov = Math.min(A.x1, B.x1) - Math.max(A.x0, B.x0) + 1, narrow = Math.min(A.x1 - A.x0, B.x1 - B.x0) + 1;
+        const hmin = Math.min(A.y1 - A.y0, B.y1 - B.y0) + 1, gap = Math.max(A.y0, B.y0) - Math.min(A.y1, B.y1);
+        // сегменти однієї цифри: перекриття по x ≥ 50 % або (для похилих цифр) ≥ 20 % при розташуванні одна над одною
+        if ((ov >= 0.5 * narrow || (ov >= 0.2 * narrow && gap >= -0.2 * hmin)) && gap <= Math.max(2, 0.3 * hmin)) {
+          Object.assign(A, { ids: A.ids.concat(B.ids), x0: Math.min(A.x0, B.x0), x1: Math.max(A.x1, B.x1), y0: Math.min(A.y0, B.y0), y1: Math.max(A.y1, B.y1), area: A.area + B.area });
+          comps.splice(b, 1); merged = true; break outer;
+        }
+      }
+    }
+    if (!comps.length) return { digits: [], score: 0, mask };
+    const h = (c) => c.y1 - c.y0 + 1, w = (c) => c.x1 - c.x0 + 1, med = (a) => { const s = [...a].sort((p, q) => p - q); return s.length % 2 ? s[s.length >> 1] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2; };
+    // рядок цифр: група компонент однакової висоти на одній лінії з найбільшою оцінкою кількість × висота²
+    const yc = (c) => (c.y0 + c.y1) / 2;
+    let best = null, bestScore = -1;
+    for (const c of comps) {
+      if (h(c) < 8) continue;
+      // суцільні смуги (проміжки між вікнами барабанів, відблиски) мають заповнення > 0,8 і майже не враховуються
+      const wt = (o) => (o.area > 0.8 * w(o) * h(o) ? 0.15 : 1);
+      const row = comps.filter((o) => Math.abs(h(o) - h(c)) < 0.2 * h(c) && Math.abs(yc(o) - yc(c)) < 0.3 * h(c));
+      // показ лічильника – це рядок щонайменше з 3 цифр; поодинокі великі об'єкти (корпус, рука) майже не враховуються
+      const score = row.reduce((a, o) => a + wt(o), 0) * h(c) * h(c) * (row.length >= 3 ? 1 : 0.05);
+      if (score > bestScore) { bestScore = score; best = c; }
+    }
+    if (!best) return { digits: [], score: 0, mask };
+    const hmax = h(best), cy = med(comps.filter((o) => Math.abs(h(o) - hmax) < 0.2 * hmax && Math.abs(yc(o) - yc(best)) < 0.3 * hmax).map(yc));
+    let digits = comps.filter((c) => Math.abs(yc(c) - cy) < 0.3 * hmax && h(c) >= 0.6 * hmax && h(c) <= 1.35 * hmax && w(c) < 1.2 * hmax).sort((p, q) => p.x0 - q.x0);
+    if (!digits.length) return { digits: [], score: 0, mask };
+    const hd = med(digits.map(h)), base = med(digits.map((c) => c.y1));
+    for (const c of comps) if (!digits.includes(c) && h(c) < 0.3 * hd && w(c) < 0.3 * hd && Math.abs(c.y1 - base) < 0.15 * hd && c.x0 > digits[0].x1 && c.x0 < digits[digits.length - 1].x0) { c.point = true; digits.push(c); }
+    digits.sort((p, q) => p.x0 - q.x0);
+    const score = digits.filter((c) => !c.point).reduce((acc, c) => acc + h(c) * h(c), 0);
+    return { score, mask, digits: digits.map((c) => {
+      if (c.point) return { point: true, x0: c.x0, x1: c.x1 };
+      const cw = w(c), ch = h(c), sub = new Float32Array(cw * ch), ids = new Set(c.ids);
+      for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) { const p = (c.y0 + y) * W + c.x0 + x; if (ids.has(lab[p])) sub[y * cw + x] = ink[p]; }
+      return { x0: c.x0, x1: c.x1, y0: c.y0, y1: c.y1, invert, fill: c.area / (cw * ch), ...inkToMnist(sub, cw, ch) };
+    }) };
+  }
+  return { Engine, toGray, toGrayMax, toMnist, inkToMnist, inkMap, segmentMeter, readMeter, segmentDigits, otsu };
 });

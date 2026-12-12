@@ -36,7 +36,7 @@
   .low b { color:#d97706; }
   .hist { margin-top:16px; border-top:1px solid var(--line); padding-top:10px; }
   .row { display:flex; justify-content:space-between; font-size:14px; padding:7px 0; border-bottom:1px solid var(--line); }
-  .row span:first-child { font-family:ui-monospace, Menlo, Consolas, monospace; font-weight:600; letter-spacing:2px; }
+  /* історія */ .row span:first-child { font-family:ui-monospace, Menlo, Consolas, monospace; font-weight:600; letter-spacing:2px; }
   .row span:last-child { color:var(--muted); font-size:12px; }
 </style>
 </head>
@@ -56,7 +56,7 @@
   <section class="card">
     <h2>ПОКАЗ ЛІЧИЛЬНИКА</h2>
     <div class="reading" id="reading">—</div>
-    <div class="sub" id="sub">Наведіть камеру на табло і натисніть «Зчитати показ»</div>
+    <div class="sub" id="sub">Наведіть рамку на цифри табло (електронного або механічного лічильника) і натисніть «Зчитати показ»</div>
     <div class="digits" id="digits"></div>
     <div class="hist"><h2>ІСТОРІЯ ЗЧИТУВАНЬ</h2><div id="hist"></div></div>
   </section>
@@ -65,7 +65,7 @@
 <script>
 {
   const $ = (id) => document.getElementById(id);
-  const { Engine, toGray, toMnist, segmentDigits } = MeterDigitEngine;
+  const { Engine, toGrayMax, readMeter } = MeterDigitEngine;
   let engine = null;
   fetch('model.json').then((r) => r.json()).then((m) => { engine = new Engine(m); });
 
@@ -90,16 +90,11 @@
     const W = 640, H = Math.round(640 * rh / rw);
     const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
     const c = cv.getContext('2d', { willReadFrequently: true }); c.drawImage(source, rx, ry, rw, rh, 0, 0, W, H);
-    const gray = toGray(c.getImageData(0, 0, W, H).data, W * H);
-    const t0 = performance.now(), segs = segmentDigits(gray, W, H), res = [];
-    for (const s of segs) {
-      if (s.w < W * 0.03) continue;                                // відкидаємо дрібні артефакти
-      const m = toMnist(s.gray, s.w, s.h, { invert: s.invert }); if (m.empty) continue;
-      const r = engine.infer(m.img); res.push({ img: m.img, ...r });
-    }
-    const ms = performance.now() - t0;
-    if (!res.length) { $('reading').textContent = '—'; $('sub').textContent = 'Цифри в рамці не знайдено'; $('digits').innerHTML = ''; return; }
-    const value = res.map((r) => r.label).join(''), minC = Math.min(...res.map((r) => r.confidence));
+    // max(R,G,B): червоні цифри дробової частини барабанного лічильника не зливаються з тлом
+    const gray = toGrayMax(c.getImageData(0, 0, W, H).data, W * H);
+    const R = readMeter(engine, gray, W, H), res = R.digits.filter((d) => !d.point), ms = R.ms;
+    if (!res.length) { $('reading').textContent = '—'; $('sub').textContent = 'Цифри в рамці не знайдено – наблизьте телефон'; $('digits').innerHTML = ''; return; }
+    const value = R.text, minC = Math.min(...res.map((r) => r.confidence));
     $('reading').textContent = value;
     $('sub').textContent = `${res.length} цифр · мін. упевненість ${(minC * 100).toFixed(0)} % · ${ms.toFixed(1)} мс на весь показ`;
     $('digits').innerHTML = '';
@@ -126,7 +121,7 @@
   const KEY = 'meterdigit.history';
   const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || []; } catch (e) { return []; } };
   function render() {
-    $('hist').innerHTML = load().slice(0, 8).map((h) => `<div class="row"><span>${h.v.replace(/[^0-9]/g, '')}</span><span>${new Date(h.t).toLocaleString('uk-UA')}</span></div>`).join('') || '<div class="sub">Ще немає зчитувань</div>';
+    $('hist').innerHTML = load().slice(0, 8).map((h) => `<div class="row"><span>${h.v.replace(/[^0-9.]/g, '')}</span><span>${new Date(h.t).toLocaleString('uk-UA')}</span></div>`).join('') || '<div class="sub">Ще немає зчитувань</div>';
   }
   function saveHistory(v) { const h = load(); h.unshift({ v, t: Date.now() }); try { localStorage.setItem(KEY, JSON.stringify(h.slice(0, 50))); } catch (e) {} render(); }
   render();
