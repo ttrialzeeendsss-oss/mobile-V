@@ -70,8 +70,9 @@
       const t0 = (typeof performance !== 'undefined' ? performance : Date).now();
       const x = new Int8Array(784);
       for (let i = 0; i < 784; i++) x[i] = gray[i] - 128;             // pixel/255 → int8 (scale 1/255, zp −128)
-      let a = conv3x3(x, 28, 28, 1, this.L.conv1); a = maxpool2(a, 28, 28, 8);
-      a = conv3x3(a, 14, 14, 8, this.L.conv2); a = maxpool2(a, 14, 14, 16);
+      const c1 = this.L.conv1.wshape[0], c2 = this.L.conv2.wshape[0];           // кількість фільтрів береться з моделі
+      let a = conv3x3(x, 28, 28, 1, this.L.conv1); a = maxpool2(a, 28, 28, c1);
+      a = conv3x3(a, 14, 14, c1, this.L.conv2); a = maxpool2(a, 14, 14, c2);
       const logits = dense(a, this.L.fc);
       const s = this.meta.logit_scale, z = this.meta.logit_zp;
       const f = Array.from(logits, (q) => (q - z) * s), mx = Math.max(...f);
@@ -205,19 +206,23 @@
         const m2 = (i2[yb * W1 + xb] - i2[ya * W1 + xb] - i2[yb * W1 + xa] + i2[ya * W1 + xa]) / n;
         const sd = Math.sqrt(Math.max(0, m2 - m * m)), d = v[y * W + x] - m, T = Math.max(12, 0.5 * sd);
         if (d > T) { mask[y * W + x] = 1; ink[y * W + x] = Math.min(1, d / (T + sd)); }
+        else if (d > 0.6 * T) { mask[y * W + x] = 2; ink[y * W + x] = d / (T + sd); }   // слабкий піксель
       }
     }
-    return { ink, mask, invert };
+    // сильні пікселі (1) – для пошуку цифр; слабкі (2) додаються до цифри під час вирізання (гістерезис),
+    // якщо з'єднані з її сильними пікселями: тонкі штрихи не розриваються, а цифри не зливаються з рамкою
+    const strong = new Uint8Array(W * H); for (let p = 0; p < W * H; p++) strong[p] = mask[p] === 1 ? 1 : 0;
+    return { ink, mask: strong, lvl: mask, invert, v };
   }
   // Компоненти зв'язності (8-сусідство): мітки та габарити
-  function components(mask, W, H) {
+  function components(mask, W, H, ink, val) {
     const lab = new Int32Array(W * H), comps = [], st = [];
     for (let p0 = 0; p0 < W * H; p0++) {
       if (!mask[p0] || lab[p0]) continue;
-      const id = comps.length + 1, c = { ids: [id], x0: W, y0: H, x1: -1, y1: -1, area: 0 };
+      const id = comps.length + 1, c = { ids: [id], x0: W, y0: H, x1: -1, y1: -1, area: 0, ink: 0, val: 0 };
       lab[p0] = id; st.push(p0);
       while (st.length) {
-        const p = st.pop(), x = p % W, y = (p / W) | 0; c.area++;
+        const p = st.pop(), x = p % W, y = (p / W) | 0; c.area++; if (ink) c.ink += ink[p]; if (val) c.val += val[p];
         if (x < c.x0) c.x0 = x; if (x > c.x1) c.x1 = x; if (y < c.y0) c.y0 = y; if (y > c.y1) c.y1 = y;
         for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
           const X = x + dx, Y = y + dy; if (X < 0 || Y < 0 || X >= W || Y >= H) continue;
@@ -271,7 +276,7 @@
     const [A, B] = cands;
     // порівняння полярностей за часткою чорнила – лише для рядків співмірної висоти (той самий об'єкт у двох полярностях)
     // і лише якщо варіант з меншою часткою розпізнано не менш упевнено
-    if (A.digits.length && B.digits.length && A.hd < 1.6 * B.hd && B.hd < 1.6 * A.hd) {
+    if (A.digits.length && B.digits.length && A.hd < 2.2 * B.hd && B.hd < 2.2 * A.hd) {
       if (A.frac < 0.7 * B.frac && A.conf >= B.conf - 0.1) B.score *= 0.3; else if (B.frac < 0.7 * A.frac && B.conf >= A.conf - 0.1) A.score *= 0.3;
     }
     const best = A.score >= B.score ? A : B;
@@ -287,8 +292,8 @@
     return { ...r, gray: a.score >= b.score ? 'luminance' : 'max', ms: (typeof performance !== 'undefined' ? performance : Date).now() - t0 };
   }
   function segmentPolarity(gray, W, H, inv) {
-    const { ink, mask, invert } = inkMap(gray, W, H, { invert: inv });
-    const { lab, comps: all } = components(mask, W, H);
+    const { ink, mask, lvl, invert, v } = inkMap(gray, W, H, { invert: inv });
+    const { lab, comps: all } = components(mask, W, H, ink, v);
     let comps = all.filter((c) => c.area >= 4 && c.x0 > 0 && c.y0 > 0 && c.x1 < W - 1 && c.y1 < H - 1 && (c.x1 - c.x0 + 1) <= 0.6 * W);
     const inside = (a, b) => a.x0 >= b.x0 && a.x1 <= b.x1 && a.y0 >= b.y0 && a.y1 <= b.y1;
     comps = comps.filter((b) => comps.filter((a) => a !== b && inside(a, b) && (a.y1 - a.y0) >= 0.2 * (b.y1 - b.y0)).length < 2);
@@ -303,7 +308,7 @@
         const hmin = Math.min(A.y1 - A.y0, B.y1 - B.y0) + 1, gap = Math.max(A.y0, B.y0) - Math.min(A.y1, B.y1);
         // сегменти однієї цифри: перекриття по x ≥ 50 % або (для похилих цифр) ≥ 20 % при розташуванні одна над одною
         if ((ov >= 0.5 * narrow || (ov >= 0.2 * narrow && gap >= -0.2 * hmin)) && gap <= Math.max(2, 0.3 * hmin)) {
-          Object.assign(A, { ids: A.ids.concat(B.ids), x0: Math.min(A.x0, B.x0), x1: Math.max(A.x1, B.x1), y0: Math.min(A.y0, B.y0), y1: Math.max(A.y1, B.y1), area: A.area + B.area });
+          Object.assign(A, { ids: A.ids.concat(B.ids), x0: Math.min(A.x0, B.x0), x1: Math.max(A.x1, B.x1), y0: Math.min(A.y0, B.y0), y1: Math.max(A.y1, B.y1), area: A.area + B.area, ink: A.ink + B.ink, val: A.val + B.val });
           comps.splice(b, 1); merged = true; break outer;
         }
       }
@@ -325,6 +330,13 @@
     if (!best) return { digits: [], score: 0, mask };
     const hmax = h(best), cy = med(comps.filter((o) => Math.abs(h(o) - hmax) < 0.2 * hmax && Math.abs(yc(o) - yc(best)) < 0.3 * hmax).map(yc));
     let digits = comps.filter((c) => Math.abs(yc(c) - cy) < 0.3 * hmax && h(c) >= 0.6 * hmax && h(c) <= 1.35 * hmax && w(c) < 1.2 * hmax).sort((p, q) => p.x0 - q.x0);
+    // слабкі за контрастом суцільні смуги (проміжки між вікнами барабанів) відкидаються: середня інтенсивність
+    // «чорнила» значно нижча, ніж у цифр рядка
+    if (digits.length >= 3) {
+      const mi = (c) => c.ink / c.area, mm = med(digits.map(mi)), mv = (c) => c.val / c.area, mmv = med(digits.map(mv));
+      // також за яскравістю: смуги корпусу між вікнами тьмяніші за цифри барабана
+      digits = digits.filter((c) => !(mi(c) < 0.85 * mm && mv(c) < 0.85 * mmv && c.area > 0.7 * w(c) * h(c)));
+    }
     if (!digits.length) return { digits: [], score: 0, mask };
     const hd = med(digits.map(h)), base = med(digits.map((c) => c.y1));
     for (const c of comps) if (!digits.includes(c) && h(c) < 0.3 * hd && w(c) < 0.3 * hd && Math.abs(c.y1 - base) < 0.15 * hd && c.x0 > digits[0].x1 && c.x0 < digits[digits.length - 1].x0) { c.point = true; digits.push(c); }
@@ -332,10 +344,20 @@
     const score = digits.filter((c) => !c.point).reduce((acc, c) => acc + h(c) * h(c), 0);
     return { score, mask, digits: digits.map((c) => {
       if (c.point) return { point: true, x0: c.x0, x1: c.x1 };
-      const cw = w(c), ch = h(c), sub = new Float32Array(cw * ch), ids = new Set(c.ids);
-      for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) { const p = (c.y0 + y) * W + c.x0 + x; if (ids.has(lab[p])) sub[y * cw + x] = ink[p]; }
-      return { x0: c.x0, x1: c.x1, y0: c.y0, y1: c.y1, invert, fill: c.area / (cw * ch), ...inkToMnist(sub, cw, ch) };
+      // вирізання з гістерезисом: від сильних пікселів цифри до з'єднаних слабких у межах габариту з полем
+      const mg = Math.max(1, Math.round(0.08 * h(c))), bx0 = Math.max(0, c.x0 - mg), by0 = Math.max(0, c.y0 - mg);
+      const bx1 = Math.min(W - 1, c.x1 + mg), by1 = Math.min(H - 1, c.y1 + mg), cw = bx1 - bx0 + 1, ch = by1 - by0 + 1;
+      const sub = new Float32Array(cw * ch), ids = new Set(c.ids), seen = new Uint8Array(cw * ch), st = [];
+      for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) { const p = (by0 + y) * W + bx0 + x; if (ids.has(lab[p])) { sub[y * cw + x] = ink[p]; seen[y * cw + x] = 1; st.push(y * cw + x); } }
+      while (st.length) {
+        const q = st.pop(), x = q % cw, y = (q / cw) | 0;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const X = x + dx, Y = y + dy; if (X < 0 || Y < 0 || X >= cw || Y >= ch) continue;
+          const r = Y * cw + X, p = (by0 + Y) * W + bx0 + X; if (!seen[r] && lvl[p] === 2) { seen[r] = 1; sub[r] = ink[p]; st.push(r); }
+        }
+      }
+      return { x0: c.x0, x1: c.x1, y0: c.y0, y1: c.y1, invert, fill: c.area / (w(c) * h(c)), ...inkToMnist(sub, cw, ch) };
     }) };
   }
-  return { Engine, toGray, toGrayMax, toMnist, inkToMnist, inkMap, segmentMeter, readMeter, readMeterRGBA, segmentDigits, otsu };
+  return { Engine, toGray, toGrayMax, toMnist, inkToMnist, inkMap, components, segmentMeter, readMeter, readMeterRGBA, segmentDigits, otsu };
 });
